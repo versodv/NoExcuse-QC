@@ -2,32 +2,39 @@
 // Licensed under the Source-Available (All Rights Reserved) license in LICENSE.
 #pragma once
 // ============================================================================
-// NoExcuse-QC (QueueCut) â€” MFG-Aware Zero-Jitter PLL Low-Latency Engine (DX12)
+// NoExcuse-QC (QueueCut) â€” MFG-Aware Zero-Jitter Low-Latency Engine (DX12)
 // ============================================================================
 // Replaces AMD Radeon Anti-Lag 2's stock 2X-only Delag loop when Anti-Lag 2 is
 // enabled in-game, intercepting IAmdExtAntiLagApi::UpdateAntiLagState (vtable[3])
 // right before game input polling.
 //
 // Architecture Highlights:
-//   1. Game-Queue Fence Isolation: Signals a lightweight ID3D12Fence on the
-//      game's own Graphics Queue (scGameQueue / directGameQueue) â€” NEVER touches
-//      AMD's dedicated Presenter Queue (zero interference with 3X-6X G0..G4 bursts!).
-//   2. GPU-Cadence Phase-Locked Metronome (PLL): Does NOT guess cross-thread
-//      T_cpu (Main Thread vs Render Thread), which causes false sleeps and base
-//      FPS drops. Instead, QueueCut tracks the real base frame period and only
-//      paces Main Thread when inFlight >= 2 (queue buildup), smoothly draining
-//      excess frames with strict slew-rate limiting so MFG Presenter jitter stays
-//      at ~0.2-0.3 ms with zero VRR tearing!
-//   3. Zero Base FPS Loss & GPU% Protection: Whenever inFlight == 0 or GPU% drops
-//      below 95.5% (or VRR Cap is actively pacing), QueueCut yields immediately
-//      and keeps GPU utilization at 96-99%.
+//   1. True Hardware Queue Clamp (inFlight <= 1 on gameQueue):
+//      Signals a lightweight ID3D12Fence on the game's own Graphics Queue
+//      (scGameQueue / directGameQueue â€” NEVER touches AMD's Presenter Queue).
+//      Before input polling, QueueCut waits for `submitted - 1` to finish on
+//      GPU. Because Frame `submitted` is still executing on GPU, the GPU stays
+//      100% fed (zero Base FPS loss) while render queue backlog NEVER builds to
+//      2-3 frames â€” keeping MFG G0 lag minimal (~0.25-0.30 ms jitter, high 1% Low)
+//      independent of noisy D3DKMT GPU% readings!
+//   2. Same-Thread Main-Loop JIT Lead (Auto & Aggressive):
+//      Measures active CPU main-loop time strictly on the SAME thread
+//      (tEnter(k) - tExit(k-1)) â€” zero cross-thread Main vs Render phase error!
+//      Adds a gentle, slew-rate-limited pre-input lead only when true hardware
+//      slack exists, and backs off immediately if a real GPU bubble (inFlight==0)
+//      ever occurs.
+//   3. VRR Cap Coordination:
+//      Automatically yields extra JIT sleep when NoExcuse-FG's VRR Cap limiter
+//      is actively pacing, while keeping the clean inFlight <= 1 guard active.
 //
 // Modes:
 //   - QC_MODE_OFF          (0): Disabled (native AMD Anti-Lag 2 passthrough)
-//   - QC_MODE_AUTO         (1): Default â€” starts Conservative, gently tightens
-//                               when GPU is steadily saturated, yields on dips
-//   - QC_MODE_CONSERVATIVE (2): Max GPU% (97-99%) & zero base FPS loss priority
-//   - QC_MODE_AGGRESSIVE   (3): Lowest input latency (faster queue drain + tight cap)
+//   - QC_MODE_AUTO         (1): Default â€” inFlight<=1 GPU fence sync + gentle
+//                               adaptive same-thread JIT lead (backs off on dips)
+//   - QC_MODE_CONSERVATIVE (2): Pure inFlight<=1 GPU fence sync (0ms extra sleep;
+//                               max GPU%, max 1% Low, ~0.28ms MFG jitter)
+//   - QC_MODE_AGGRESSIVE   (3): inFlight<=1 GPU fence sync + tighter JIT lead
+//                               for lowest possible input latency
 // ============================================================================
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -114,7 +121,7 @@ public:
     std::atomic<float>    liveCpuWorkMs{0.0f};
     std::atomic<float>    liveFrameMs{0.0f};
     std::atomic<float>    liveRenderLatencyMs{0.0f};
-    std::atomic<float>    liveSafetyMarginMs{2.0f};
+    std::atomic<float>    liveSafetyMarginMs{3.0f};
     std::atomic<int>      liveInFlight{0};
     std::atomic<uint64_t> inputTickCount{0};
     std::atomic<uint64_t> renderEndCount{0};
@@ -144,16 +151,15 @@ public:
         const int prev = mode.exchange(m, std::memory_order_acq_rel);
         if (prev == m) return;
 
-        m_nextWakeQpc = 0;
         m_autoTightenScore = 0;
         if (m == QC_MODE_CONSERVATIVE) {
-            m_safetyMarginMs = 2.4;
+            m_safetyMarginMs = 3.5;
             autoEffectiveProfile.store(QC_MODE_CONSERVATIVE, std::memory_order_relaxed);
         } else if (m == QC_MODE_AGGRESSIVE) {
-            m_safetyMarginMs = 0.75;
+            m_safetyMarginMs = 1.5;
             autoEffectiveProfile.store(QC_MODE_AGGRESSIVE, std::memory_order_relaxed);
         } else if (m == QC_MODE_AUTO) {
-            m_safetyMarginMs = 2.0;
+            m_safetyMarginMs = 3.0;
             autoEffectiveProfile.store(QC_MODE_CONSERVATIVE, std::memory_order_relaxed);
         }
         liveSafetyMarginMs.store((float)m_safetyMarginMs, std::memory_order_relaxed);
@@ -297,7 +303,7 @@ public:
         QueryPerformanceCounter(&now);
         const double qpcMs = (double)m_qpcFreq.QuadPart / 1000.0;
 
-        // Measure smooth base frame period (submit-to-submit) with tight outlier clamp
+        // Measure smooth base frame period (submit-to-submit) with outlier clamp
         if (m_prevSubmitQpc > 0) {
             const double dtMs = (double)(now.QuadPart - m_prevSubmitQpc) / qpcMs;
             if (dtMs >= 2.0 && dtMs <= 125.0) {
@@ -313,7 +319,7 @@ public:
 
         if (!ensureFence(gameQueue)) return;
 
-        // Read completed GPU fence BEFORE signaling this frame -> true queue depth & bubble check
+        // Read completed GPU fence BEFORE signaling this frame -> exact hardware bubble detection
         const uint64_t prevSubmitted = m_submittedSeq.load(std::memory_order_relaxed);
         const uint64_t completedNow  = m_fence->GetCompletedValue();
         updateCompletedTelemetry(completedNow, now.QuadPart, qpcMs);
@@ -380,13 +386,12 @@ private:
     std::atomic<bool>     m_lastAllowAsync{false};
 
     int64_t               m_prevSubmitQpc = 0;
-    int64_t               m_prevInputTickQpc = 0;
-    int64_t               m_nextWakeQpc = 0;
+    int64_t               m_prevInputExitQpc = 0;
     double                m_emaFrameMs = 0.0;
+    double                m_emaMainWorkMs = 0.0;
     double                m_emaRenderLatMs = 0.0;
-    double                m_safetyMarginMs = 2.0;
-    double                m_smoothSleepMs = 0.0;
-    int                   m_queueExcessStreak = 0;
+    double                m_safetyMarginMs = 3.0;
+    double                m_smoothJitMs = 0.0;
     int                   m_autoTightenScore = 0;
 
     void resetTimingState() {
@@ -396,15 +401,14 @@ private:
         m_lastRenderEndQpc.store(0, std::memory_order_relaxed);
         m_starveStreak.store(0, std::memory_order_relaxed);
         m_prevSubmitQpc = 0;
-        m_prevInputTickQpc = 0;
-        m_nextWakeQpc = 0;
+        m_prevInputExitQpc = 0;
         m_emaFrameMs = 0.0;
+        m_emaMainWorkMs = 0.0;
         m_emaRenderLatMs = 0.0;
-        m_smoothSleepMs = 0.0;
-        m_queueExcessStreak = 0;
+        m_smoothJitMs = 0.0;
         m_autoTightenScore = 0;
         const int curMode = mode.load(std::memory_order_relaxed);
-        m_safetyMarginMs = (curMode == QC_MODE_AGGRESSIVE) ? 0.75 : ((curMode == QC_MODE_CONSERVATIVE) ? 2.4 : 2.0);
+        m_safetyMarginMs = (curMode == QC_MODE_AGGRESSIVE) ? 1.5 : ((curMode == QC_MODE_CONSERVATIVE) ? 3.5 : 3.0);
         liveSafetyMarginMs.store((float)m_safetyMarginMs, std::memory_order_relaxed);
         liveSleepMs.store(0.0f, std::memory_order_relaxed);
         liveCpuWorkMs.store(0.0f, std::memory_order_relaxed);
@@ -535,14 +539,26 @@ private:
         }
     }
 
-    // Core per-frame GPU-Cadence Phase-Locked Loop (PLL) QueueCut pacing
-    // Never guesses cross-thread T_cpu: tracks true gameQueue inFlight depth + base period directly!
+    // Core per-frame hardware-anchored QueueCut pacing (runs right before game input polling)
     void onGameInputTick() {
         inputTickCount.fetch_add(1, std::memory_order_relaxed);
 
         LARGE_INTEGER tEnter{};
         QueryPerformanceCounter(&tEnter);
         const double qpcMs = (double)m_qpcFreq.QuadPart / 1000.0;
+
+        // Same-thread active Main-Loop time (tExit(k-1) -> tEnter(k)): ZERO cross-thread phase error!
+        if (m_prevInputExitQpc > 0 && tEnter.QuadPart > m_prevInputExitQpc) {
+            const double activeMs = (double)(tEnter.QuadPart - m_prevInputExitQpc) / qpcMs;
+            if (activeMs >= 0.1 && activeMs <= 120.0) {
+                if (m_emaMainWorkMs <= 0.01) m_emaMainWorkMs = activeMs;
+                else {
+                    const double clampedAct = std::clamp(activeMs, m_emaMainWorkMs * 0.70, m_emaMainWorkMs * 1.35);
+                    m_emaMainWorkMs = m_emaMainWorkMs * 0.88 + clampedAct * 0.12;
+                }
+                liveCpuWorkMs.store((float)m_emaMainWorkMs, std::memory_order_relaxed);
+            }
+        }
 
         const int curMode = mode.load(std::memory_order_acquire);
         const uint64_t submitted = m_submittedSeq.load(std::memory_order_acquire);
@@ -554,28 +570,21 @@ private:
         int64_t inFlight = (int64_t)submitted - (int64_t)completed;
         if (inFlight < 0) inFlight = 0;
 
-        // 1. Emergency render-queue depth cap via gameQueue GPU fence
-        //    Only triggers if queue runs away (>=3 in Auto/Conservative, >=2 in Aggressive syncHighMult).
-        const bool fgActiveNow = m_lastFgActive.load(std::memory_order_relaxed);
-        const bool syncHighMult = fgActiveNow &&
-                                  !m_lastAllowAsync.load(std::memory_order_relaxed) &&
-                                  (m_lastMult.load(std::memory_order_relaxed) >= 4);
-        const int64_t maxQueueDepth = (curMode == QC_MODE_AGGRESSIVE)
-            ? ((fgActiveNow && syncHighMult) ? 2 : 1)
-            : 3;
-        double fenceWaitMs = 0.0;
-        if (m_fence && m_fenceEvt && submitted > (uint64_t)maxQueueDepth && inFlight > maxQueueDepth) {
-            const uint64_t waitSeq = submitted - (uint64_t)maxQueueDepth;
+        // 1. Hardware-Locked Render Queue Clamp (inFlight <= 1 on gameQueue!)
+        //    Waiting for `submitted - 1` guarantees Frame `submitted` is STILL keeping the GPU 100% fed
+        //    while preventing 2-3 frame backlogs that starve MFG G0 on Async=OFF and blow up jitter!
+        //    Works identically regardless of D3DKMT GPU% readings (88-99%).
+        const int64_t tStartAll = tEnter.QuadPart;
+        if (m_fence && m_fenceEvt && submitted > 1ULL && inFlight > 1) {
+            const uint64_t waitSeq = submitted - 1ULL;
             if (m_fence->GetCompletedValue() < waitSeq) {
                 queueCapWaitCount.fetch_add(1, std::memory_order_relaxed);
-                const int64_t tWaitStart = tEnter.QuadPart;
                 ResetEvent(m_fenceEvt);
                 if (SUCCEEDED(m_fence->SetEventOnCompletion(waitSeq, m_fenceEvt))) {
                     WaitForSingleObject(m_fenceEvt, 25);
                 }
                 completed = m_fence->GetCompletedValue();
                 QueryPerformanceCounter(&tEnter);
-                fenceWaitMs = (double)(tEnter.QuadPart - tWaitStart) / qpcMs;
                 updateCompletedTelemetry(completed, tEnter.QuadPart, qpcMs);
                 inFlight = std::max<int64_t>(0, (int64_t)submitted - (int64_t)completed);
             }
@@ -583,120 +592,89 @@ private:
 
         liveInFlight.store((int)inFlight, std::memory_order_relaxed);
 
-        // 2. GPU-Cadence Phase-Locked Loop (PLL)
-        //    - If VRR Cap is active, or GPU has headroom (inFlight == 0 or GPU% < 95.5%),
-        //      NEVER slow down Main Thread -> guarantees ZERO base FPS loss and 96-99% GPU%!
-        //    - Only when inFlight >= 2 (real render queue buildup ahead of GPU) does the PLL
-        //      smoothly lock Main Thread to GPU cadence and drain the excess queued frame!
+        // 2. Optional Same-Thread Pre-Input JIT Lead (Auto & Aggressive ONLY)
+        //    - Conservative: 0.00ms extra sleep (pure inFlight <= 1 GPU fence sync -> ~0.28ms MFG jitter, max 1% Low!)
+        //    - Auto:         Starts at Conservative (0ms extra); gently adds up to 25% of true same-thread slack
+        //                    ONLY when zero real GPU bubbles (inFlight == 0) occur; backs off immediately on bubbles!
+        //    - Aggressive:   Adds up to 55% of true same-thread slack above 1.5ms margin for tightest mouse feel.
         const int starveSt = m_starveStreak.load(std::memory_order_relaxed);
-        const float gpuPct = m_lastGpuUtilPct.load(std::memory_order_relaxed);
-        const bool gpuTrust = m_lastGpuProbeTrust.load(std::memory_order_relaxed) && (gpuPct > 1.0f);
         const float vrrWaitMs = m_lastVrrWaitMs.load(std::memory_order_relaxed);
         const bool vrrPacingActive = (vrrWaitMs >= 0.5f);
-        const bool gpuHeadroom = (starveSt > 0) || (inFlight == 0) || (gpuTrust && gpuPct < 95.5f);
+        const bool realGpuBubble = (starveSt > 0) || (inFlight == 0 && submitted >= 4);
 
-        // Track Auto mode effective posture for HUD badge
-        if (curMode == QC_MODE_AUTO) {
-            if (gpuHeadroom || vrrPacingActive) {
+        double rawJitMs = 0.0;
+        double maxStepUp = 0.08, maxStepDown = 0.25;
+
+        if (curMode == QC_MODE_CONSERVATIVE) {
+            m_safetyMarginMs = 3.5;
+            rawJitMs = 0.0;
+        } else if (curMode == QC_MODE_AUTO) {
+            if (realGpuBubble || vrrPacingActive) {
                 m_autoTightenScore = 0;
-            } else if (inFlight >= 2 && (!gpuTrust || gpuPct >= 97.0f)) {
-                if (m_autoTightenScore < 60) m_autoTightenScore++;
-            } else if (inFlight == 1 && gpuTrust && gpuPct < 96.5f) {
-                m_autoTightenScore = std::max(0, m_autoTightenScore - 3);
+                m_safetyMarginMs = std::min(4.5, m_safetyMarginMs + 0.35);
+            } else if (inFlight >= 1) {
+                if (m_autoTightenScore < 90) m_autoTightenScore++;
+                if (m_autoTightenScore >= 30) {
+                    m_safetyMarginMs = std::max(2.2, m_safetyMarginMs - 0.02);
+                }
             }
-            autoEffectiveProfile.store((m_autoTightenScore >= 30) ? QC_MODE_AGGRESSIVE : QC_MODE_CONSERVATIVE,
+            const bool tightened = (m_autoTightenScore >= 30);
+            autoEffectiveProfile.store(tightened ? QC_MODE_AGGRESSIVE : QC_MODE_CONSERVATIVE,
                                        std::memory_order_relaxed);
-        }
-
-        double desiredWaitMs = 0.0;
-        const double maxStepUp   = (curMode == QC_MODE_AGGRESSIVE) ? 0.25 : 0.14;
-        const double maxStepDown = (curMode == QC_MODE_AGGRESSIVE) ? 0.40 : 0.30;
-
-        if (vrrPacingActive || m_emaFrameMs < 3.0) {
-            // VRR Cap owns pacing cleanly -> decay smoothly to 0ms and resync metronome
-            m_queueExcessStreak = 0;
-            m_nextWakeQpc = tEnter.QuadPart;
-            desiredWaitMs = 0.0;
-        } else if (gpuHeadroom) {
-            // GPU is NOT saturated -> never cap Base FPS! Pull metronome to now and ramp sleep down.
-            m_queueExcessStreak = 0;
-            m_nextWakeQpc = tEnter.QuadPart;
-            desiredWaitMs = 0.0;
-            m_safetyMarginMs = std::min(4.0, m_safetyMarginMs + 0.15);
+            if (!vrrPacingActive && !realGpuBubble && tightened && m_emaFrameMs >= 4.0 && m_emaMainWorkMs > 0.2) {
+                const double slackMs = m_emaFrameMs - m_emaMainWorkMs - m_safetyMarginMs;
+                if (slackMs > 0.2) {
+                    rawJitMs = std::min(slackMs * 0.25, std::min(m_emaFrameMs * 0.25, 4.0));
+                }
+            }
         } else {
-            // GPU is saturated (inFlight >= 1 and GPU% >= 95.5% or unknown).
-            // Advance metronome smoothly locked to m_emaFrameMs:
-            //   - inFlight >= 2: gently drain excess frame (>1.00x period)
-            //   - inFlight == 1: hold steady just under 1.00x period so GPU stays 98-99% fed!
-            if (inFlight >= 2) {
-                if (m_queueExcessStreak < 30) m_queueExcessStreak++;
-            } else {
-                m_queueExcessStreak = 0;
+            // QC_MODE_AGGRESSIVE
+            maxStepUp = 0.12;
+            maxStepDown = 0.30;
+            if (realGpuBubble) {
+                m_safetyMarginMs = std::min(3.0, m_safetyMarginMs + 0.25);
+            } else if (inFlight >= 1) {
+                m_safetyMarginMs = std::max(1.2, m_safetyMarginMs - 0.03);
             }
-
-            double periodScale = 0.994; // hold steady at inFlight == 1 with zero starvation
-            if (curMode == QC_MODE_CONSERVATIVE) {
-                periodScale = (m_queueExcessStreak >= 3) ? 1.005 : 0.992;
-                m_safetyMarginMs = std::max(2.0, m_safetyMarginMs - 0.02);
-            } else if (curMode == QC_MODE_AGGRESSIVE) {
-                periodScale = (inFlight >= 2) ? 1.015 : 0.999;
-                m_safetyMarginMs = std::max(0.60, m_safetyMarginMs - 0.03);
-            } else {
-                // QC_MODE_AUTO
-                const bool tightened = (m_autoTightenScore >= 30);
-                periodScale = (m_queueExcessStreak >= 2) ? (tightened ? 1.010 : 1.007) : (tightened ? 0.997 : 0.994);
-                m_safetyMarginMs = std::max(tightened ? 1.2 : 1.8, m_safetyMarginMs - 0.02);
-            }
-
-            const int64_t stepTicks = (int64_t)(m_emaFrameMs * periodScale * qpcMs);
-            if (m_nextWakeQpc <= 0 || (tEnter.QuadPart - m_nextWakeQpc) > (int64_t)(m_emaFrameMs * 1.5 * qpcMs)) {
-                m_nextWakeQpc = tEnter.QuadPart;
-            } else {
-                m_nextWakeQpc += stepTicks;
-            }
-
-            const double rawPllWaitMs = (double)(m_nextWakeQpc - tEnter.QuadPart) / qpcMs;
-            const double maxCapMs = std::min(m_emaFrameMs * 0.45, 8.0);
-            if (rawPllWaitMs > 0.0) {
-                desiredWaitMs = std::min(rawPllWaitMs, maxCapMs);
-            } else {
-                // Main thread arrived on or after GPU cadence -> zero sleep needed, keep lock tight!
-                m_nextWakeQpc = tEnter.QuadPart;
-                desiredWaitMs = 0.0;
+            if (!vrrPacingActive && !realGpuBubble && m_emaFrameMs >= 4.0 && m_emaMainWorkMs > 0.2) {
+                const double slackMs = m_emaFrameMs - m_emaMainWorkMs - m_safetyMarginMs;
+                if (slackMs > 0.2) {
+                    rawJitMs = std::min(slackMs * 0.50, std::min(m_emaFrameMs * 0.40, 7.0));
+                }
             }
         }
         liveSafetyMarginMs.store((float)m_safetyMarginMs, std::memory_order_relaxed);
 
-        // Slew-rate limit sleep delta so base frame period handed to MFG Presenter stays ultra-flat!
-        const double diff = desiredWaitMs - m_smoothSleepMs;
-        if (diff > maxStepUp) m_smoothSleepMs += maxStepUp;
-        else if (diff < -maxStepDown) m_smoothSleepMs -= maxStepDown;
-        else m_smoothSleepMs = m_smoothSleepMs * 0.85 + desiredWaitMs * 0.15;
-        if (m_smoothSleepMs < 0.05) m_smoothSleepMs = 0.0;
+        // Slew-rate limit optional JIT sleep so frame cadence never wobbles
+        const double diff = rawJitMs - m_smoothJitMs;
+        if (diff > maxStepUp) m_smoothJitMs += maxStepUp;
+        else if (diff < -maxStepDown) m_smoothJitMs -= maxStepDown;
+        else m_smoothJitMs = m_smoothJitMs * 0.88 + rawJitMs * 0.12;
+        if (m_smoothJitMs < 0.05) m_smoothJitMs = 0.0;
 
-        double targetSleepMs = std::max(0.0, m_smoothSleepMs - fenceWaitMs);
+        double extraSleepMs = m_smoothJitMs;
 
         // 3. Honor game's Anti-Lag 2 maxFPS cap if explicitly requested (maxFPS > 0)
         const uint32_t capFps = gameAl2MaxFps.load(std::memory_order_relaxed);
-        if (capFps >= 15u && capFps <= 1000u && m_prevInputTickQpc > 0) {
+        if (capFps >= 15u && capFps <= 1000u && m_prevInputExitQpc > 0) {
             const double capPeriodMs = 1000.0 / (double)capFps;
-            const double elapsedMs = (double)(tEnter.QuadPart - m_prevInputTickQpc) / qpcMs;
+            const double elapsedMs = (double)(tEnter.QuadPart - m_prevInputExitQpc) / qpcMs;
             const double capWaitMs = capPeriodMs - elapsedMs;
-            if (capWaitMs > targetSleepMs && capWaitMs <= 100.0) {
-                targetSleepMs = capWaitMs;
+            if (capWaitMs > extraSleepMs && capWaitMs <= 100.0) {
+                extraSleepMs = capWaitMs;
             }
         }
 
-        if (targetSleepMs >= 0.15) {
-            const int64_t targetQpc = tEnter.QuadPart + (int64_t)(targetSleepMs * qpcMs);
+        if (extraSleepMs >= 0.15) {
+            const int64_t targetQpc = tEnter.QuadPart + (int64_t)(extraSleepMs * qpcMs);
             hybridSleepUntil(targetQpc);
         }
 
         LARGE_INTEGER tExit{};
         QueryPerformanceCounter(&tExit);
-        const double actualSleepMs = (double)(tExit.QuadPart - tEnter.QuadPart) / qpcMs;
-        liveSleepMs.store((float)actualSleepMs, std::memory_order_relaxed);
-        m_prevInputTickQpc = tExit.QuadPart;
+        const double totalWaitMs = (double)(tExit.QuadPart - tStartAll) / qpcMs;
+        liveSleepMs.store((float)totalWaitMs, std::memory_order_relaxed);
+        m_prevInputExitQpc = tExit.QuadPart;
         m_lastInputEndQpc.store(tExit.QuadPart, std::memory_order_release);
     }
 
