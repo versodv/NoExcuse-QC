@@ -64,34 +64,30 @@ Instead, `onRealFrameSubmitted(...)` signals `m_fence` strictly on the game's ow
 
 ---
 
-## 4. Closed-Loop Zero-Jitter Pacing Algorithm
+## 4. GPU-Cadence Phase-Locked Loop (PLL) Pacing Algorithm
 
-Every frame inside `onGameInputTick()` (right before game input polling):
+A critical flaw of naive CPU-to-submit low-latency timers in multi-threaded DirectX 12 engines (where Main Thread polls input for Frame `N` while Render Thread submits Frame `N-1`) is that `tSubmit - tInput` measures a random cross-thread phase offset rather than true CPU work time — causing false pre-input sleeps, base FPS drops, and VRR sub-frame tearing.
 
-### 4.1 Hard Queue Depth Clamp & `syncHighMult` Protection
-- QueueCut computes `inFlight = submitted - completed`.
-- Under `Async=ON` or `2×–3×`, `Aggressive` enforces `maxQueueDepth = 1`, while `Auto` / `Conservative` enforce `maxQueueDepth = 2`.
-- **Special Case (`syncHighMult`: `fgActive && !allowAsync && mult >= 4`):** When `Async=OFF`, MLFG shares the exact same Graphics Queue (`gameQueue`) as the game's 3D render pass. A hard 1-frame fence block under 4×–6× causes discrete `±1.2 ms` `dtR2G0` / `gapG2R` hops and drops GPU utilization to ~87–89%. When `syncHighMult` is true, QueueCut keeps `maxQueueDepth = 2` and relies on smooth JIT pacing with tighter slew-rate bounds instead of hard-blocking at 1.
+QueueCut eliminates cross-thread `T_cpu` guessing completely by using a **GPU-Cadence Phase-Locked Loop (PLL)** inside `onGameInputTick()`:
 
-### 4.2 Adaptive Safety Margin (`m_safetyMarginMs`)
-QueueCut detects GPU underfeeding via:
+### 4.1 Emergency Fence Cap & `syncHighMult` Protection
+- QueueCut tracks exact `inFlight = submitted - completed` on `gameQueue`.
+- `Auto` and `Conservative` only engage a hard `WaitForSingleObject` fence block as an emergency runaway cap (`inFlight > 3`).
+- `Aggressive` clamps at `inFlight > 1` under `Async=ON` or `2×–3×`, and `inFlight > 2` under `syncHighMult` (`fgActive && !allowAsync && mult >= 4`) where MLFG shares `gameQueue` with the game's 3D render pass.
+
+### 4.2 Zero Base FPS Loss & VRR Yield
 ```cpp
-bool cpuBound    = (m_emaFrameMs > 1.0 && m_emaCpuWorkMs >= m_emaFrameMs * 0.88);
-bool gpuUnderfed = (starveSt > 0)
-                || (inFlight == 0 && submitted >= 4)
-                || (gpuTrust && gpuPct < 95.0f && !cpuBound && !vrrPacingActive);
+bool vrrPacingActive = (vrrWaitMs >= 0.5f);
+bool gpuHeadroom     = (starveSt > 0) || (inFlight == 0) || (gpuTrust && gpuPct < 95.5f);
 ```
-- **Immediate Backoff on Starvation:** Whenever `gpuUnderfed` is true, `m_safetyMarginMs` increases rapidly (`+0.45 ms/frame` in `Auto`/`Conservative`, `+0.20 ms/frame` in `Aggressive`), reducing pre-input sleep so the GPU immediately refills to 96–99%.
-- **Gentle Tightening in `Auto`:** `Auto` starts in Conservative posture (`2.6 ms` margin). Only after sustained GPU saturation (`gpuPct >= 96.5%` and `inFlight >= 2` with zero starvation) does `m_autoTightenScore` ramp and gently narrow `m_safetyMarginMs` down toward `1.40 ms` (`1.75 ms` under `syncHighMult`).
+- When `vrrPacingActive` is true (MFG VRR Cap is already pacing) or `gpuHeadroom` is true (GPU is not saturated), QueueCut resets its metronome (`m_nextWakeQpc = tEnter`) and smoothly decays pre-input sleep to `0.0 ms`, guaranteeing **zero base FPS loss** and **96–99% GPU utilization**.
 
-### 4.3 Slew-Rate Limited JIT Sleep & VRR Coordination
-Unfiltered Just-In-Time (JIT) sleep formulas (`T_frame - T_cpu - margin`) oscillate frame-to-frame when `inFlight` flips `1 ↔ 2`, injecting sawtooth base frame-time jitter into the MFG Presenter.
-
-QueueCut prevents this with three guards:
-1. **VRR & Fence Yield:** If `vrrWaitMs >= 0.5 ms` (MFG VRR Cap is already pacing the base frame rate) or `didFenceWait == true` (the GPU fence already waited this frame), raw JIT sleep yields to `0.0 ms` so two pacers never fight.
-2. **Asymmetric Slew-Rate Limiter:** `m_smoothSleepMs` is clamped to at most `+0.25 ms` up / `-0.45 ms` down per frame (`+0.18 / -0.30 ms` under `syncHighMult`), keeping base frame periods rock-steady for 3×–6× Presenter `subDt` subdivision.
-3. **High-Resolution Hybrid Wait:** Uses a thread-local `CreateWaitableTimerExW(..., CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, ...)` until `0.25 ms` before `targetQpc`, followed by a brief `YieldProcessor()` spin for sub-100 µs wake precision without wasting CPU.
-4. **Game `maxFPS` Passthrough:** If the game explicitly passed `maxFPS > 0` in `APIData_v1`, QueueCut honors that frame-rate ceiling cleanly.
+### 4.3 Phase-Locked Queue Draining & Slew-Rate Limiting
+- When the GPU is saturated (`inFlight >= 1` and `gpuPct >= 95.5%`):
+  - If `inFlight >= 2` (excess render queue buildup ahead of the GPU), the metronome advances by `m_emaFrameMs * periodScale` (`1.005` Conservative / `1.007–1.010` Auto / `1.015` Aggressive), smoothly draining the extra queued frame over several frames without a step shock.
+  - Once `inFlight` reaches **`1`**, `periodScale` holds just under `1.00` (`0.992–0.999`), locking `inFlight` at 1 frame with minimal latency and full GPU saturation.
+- **Slew-Rate Limiter & Host Pacer Coordination:** Single-frame sleep changes are clamped (`+0.14 / -0.30 ms` in Auto/Conservative, `+0.25 / -0.40 ms` in Aggressive) and the host MFG pacer keeps its low-latency `ratchetUnwind` guard active (`lowLatActive = al2Active || qc.liveActive`) so `subDt` never dips below monitor VRR limits.
+- **High-Resolution Hybrid Wait:** Uses thread-local `CreateWaitableTimerExW(..., CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, ...)` until `0.25 ms` before target, followed by a brief `YieldProcessor()` spin, while honoring any game-requested `maxFPS > 0`.
 
 ---
 

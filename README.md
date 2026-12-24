@@ -33,7 +33,7 @@ If a game does **not** use Anti-Lag 2 (or you turn Anti-Lag 2 off in the game me
 
 ## Modes
 
-QueueCut appears as a single clean button at the bottom of the **`[Home]`** in-game overlay menu (and in the **OptiScaler** plugin tab). By default it starts in **`Auto`**; click it (or use Left/Right/Enter) to switch manually at any time:
+QueueCut appears as a single clean dropdown button at the bottom of the **`[Home]`** in-game overlay menu (and in the **OptiScaler** plugin tab). By default it starts in **`Auto`**; click it (or press **Enter**) to open the dropdown list and use the **Up/Down** keys or mouse to choose between **`Off`**, **`Auto`**, **`Conservative`**, and **`Aggressive`** at any time:
 
 | Mode | Best For | Behavior |
 | :--- | :--- | :--- |
