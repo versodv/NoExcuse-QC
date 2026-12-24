@@ -1,0 +1,9 @@
+build/
+dist/
+*.exe
+*.dll
+*.o
+*.obj
+*.pdb
+*.log
+*.ini.bak

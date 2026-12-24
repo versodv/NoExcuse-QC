@@ -1,0 +1,54 @@
+Source-Available License — All Rights Reserved
+
+Copyright (c) 2026 versodv
+Repository: https://github.com/versodv/NoExcuse-QC
+
+All rights in and to the source code, documentation, build scripts, tests,
+and official release binaries in this repository (collectively, the
+"Software") are reserved exclusively by the copyright holder (versodv),
+except as explicitly permitted below.
+
+1. Permitted Uses
+   You are granted a limited, revocable, non-exclusive, non-transferable,
+   non-sublicensable license ONLY to:
+   a) View, read, and audit the source code for transparency, security
+      verification, and personal study.
+   b) Clone and compile the Software locally solely for your own personal,
+      non-commercial, single-player use on hardware you own.
+   c) Download and use official release packages published directly by
+      versodv at https://github.com/versodv/NoExcuse-QC/releases (or bundled
+      within official NoExcuse-FG releases) for personal, non-commercial use.
+   d) Fork the repository on GitHub solely to prepare and submit Pull
+      Requests back to the official upstream repository
+      (https://github.com/versodv/NoExcuse-QC).
+
+2. Prohibited Uses
+   Without prior written permission from the copyright holder (versodv),
+   you may NOT:
+   a) Redistribute, mirror, repack, re-upload, or publish the Software
+      (source code or compiled binaries, in whole or in part, modified or
+      unmodified) on any website, mod hub, Discord, Patreon, or third-party
+      archive.
+   b) Copy, extract, adapt, or integrate any portion of the Software into
+      another mod, wrapper, loader, tool, or software project.
+   c) Distribute modified builds, derivative works, or rebranded versions
+      of the Software.
+   d) Use the Software for any commercial purpose, paid access, paywall,
+      or monetization of any kind.
+   e) Remove, obscure, or alter any copyright notices, authorship credits,
+      or binary version metadata.
+
+3. Trademarks & Third-Party References
+   "AMD", "Radeon", "RDNA", "Anti-Lag 2", and "FidelityFX" are trademarks of
+   Advanced Micro Devices, Inc. "DirectX" and "Direct3D" are trademarks of
+   Microsoft Corporation. This project has no affiliation with or endorsement
+   from AMD or Microsoft.
+
+4. Disclaimer of Warranty & Limitation of Liability
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+   OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT.
+   IN NO EVENT SHALL THE AUTHOR OR COPYRIGHT HOLDER BE LIABLE FOR ANY
+   CLAIM, DAMAGES, OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+   TORT, OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+   SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
