@@ -421,7 +421,7 @@ private:
         liveFrameMs.store(0.0f, std::memory_order_relaxed);
         liveRenderLatencyMs.store(0.0f, std::memory_order_relaxed);
         liveInFlight.store(0, std::memory_order_relaxed);
-        memset(m_slots, 0, sizeof(m_slots));
+        for (auto& s : m_slots) s = FrameSlot{};
     }
 
     void restoreVtableLocked() {
@@ -485,7 +485,7 @@ private:
             m_fenceDev = dev;
             m_submittedSeq.store(0, std::memory_order_relaxed);
             m_lastCompletedSeq.store(0, std::memory_order_relaxed);
-            memset(m_slots, 0, sizeof(m_slots));
+            for (auto& s : m_slots) s = FrameSlot{};
         }
         dev->Release();
         return m_fence != nullptr;
@@ -563,26 +563,29 @@ private:
         int64_t inFlight = (int64_t)submitted - (int64_t)completed;
         if (inFlight < 0) inFlight = 0;
 
-        // 1. Hard render-queue depth cap via gameQueue GPU fence (prevents 2-3 frame latency buildup)
-        //    When Async=OFF at 4X-6X, MLFG runs on the same Graphics Queue as the game: a hard 1-frame
-        //    fence block causes discrete Â±1.2ms dtR2G0/gapG2R hops and drops GPU% to ~87-89%. Keeping
-        //    hard cap at 2 for syncHighMult lets smooth JIT pacing trim latency without starving GPU!
-        const bool syncHighMult = m_lastFgActive.load(std::memory_order_relaxed) &&
+        // 1. Emergency render-queue depth cap via gameQueue GPU fence (prevents runaway queue buildup)
+        //    Normal steady-state pacing is handled purely by the slew-rate-limited smooth sleep below
+        //    so discrete WaitForSingleObject stalls NEVER inject jitter into 2X-6X MFG Presenter pacing!
+        const bool fgActiveNow = m_lastFgActive.load(std::memory_order_relaxed);
+        const bool syncHighMult = fgActiveNow &&
                                   !m_lastAllowAsync.load(std::memory_order_relaxed) &&
                                   (m_lastMult.load(std::memory_order_relaxed) >= 4);
-        const int64_t maxQueueDepth = (curMode == QC_MODE_AGGRESSIVE && !syncHighMult) ? 1 : 2;
-        bool didFenceWait = false;
+        const int64_t maxQueueDepth = (curMode == QC_MODE_AGGRESSIVE)
+            ? ((fgActiveNow && syncHighMult) ? 2 : 1)
+            : 3;
+        double fenceWaitMs = 0.0;
         if (m_fence && m_fenceEvt && submitted > (uint64_t)maxQueueDepth && inFlight > maxQueueDepth) {
             const uint64_t waitSeq = submitted - (uint64_t)maxQueueDepth;
             if (m_fence->GetCompletedValue() < waitSeq) {
                 queueCapWaitCount.fetch_add(1, std::memory_order_relaxed);
-                didFenceWait = true;
+                const int64_t tWaitStart = tEnter.QuadPart;
                 ResetEvent(m_fenceEvt);
                 if (SUCCEEDED(m_fence->SetEventOnCompletion(waitSeq, m_fenceEvt))) {
                     WaitForSingleObject(m_fenceEvt, 25);
                 }
                 completed = m_fence->GetCompletedValue();
                 QueryPerformanceCounter(&tEnter);
+                fenceWaitMs = (double)(tEnter.QuadPart - tWaitStart) / qpcMs;
                 updateCompletedTelemetry(completed, tEnter.QuadPart, qpcMs);
                 inFlight = std::max<int64_t>(0, (int64_t)submitted - (int64_t)completed);
             }
@@ -602,14 +605,14 @@ private:
 
         const double syncPadMs = syncHighMult ? 0.35 : 0.0;
         double minMargin = 2.2 + syncPadMs, maxMargin = 4.8, sleepScale = 0.72;
-        double maxStepUp = syncHighMult ? 0.18 : 0.25;
-        double maxStepDown = syncHighMult ? 0.30 : 0.45;
+        double maxStepUp = 0.12;
+        double maxStepDown = 0.25;
         if (curMode == QC_MODE_AGGRESSIVE) {
             minMargin = 0.50 + syncPadMs;
             maxMargin = 2.00;
             sleepScale = syncHighMult ? 0.86 : 0.90;
-            maxStepUp = syncHighMult ? 0.25 : 0.40;
-            maxStepDown = syncHighMult ? 0.40 : 0.60;
+            maxStepUp = 0.20;
+            maxStepDown = 0.35;
             if (gpuUnderfed) {
                 m_safetyMarginMs = std::min(maxMargin, m_safetyMarginMs + 0.20);
             } else if (inFlight >= 1) {
@@ -620,18 +623,18 @@ private:
             maxMargin = 4.80;
             sleepScale = 0.72;
             if (gpuUnderfed) {
-                m_safetyMarginMs = std::min(maxMargin, m_safetyMarginMs + 0.45);
+                m_safetyMarginMs = std::min(maxMargin, m_safetyMarginMs + 0.35);
             } else if (inFlight >= 2 && (!gpuTrust || gpuPct >= 96.5f)) {
                 m_safetyMarginMs = std::max(minMargin, m_safetyMarginMs - 0.03);
             }
         } else {
             // QC_MODE_AUTO: starts Conservative (2.6ms), gently tightens only when GPU is
-            // solidly saturated (>=96.5%) with zero starvation, and backs off immediately on dips!
+            // solidly saturated (>=96.5%) with zero starvation, and backs off smoothly on dips!
             minMargin = 1.40 + syncPadMs;
             maxMargin = 4.50;
             if (gpuUnderfed) {
                 m_autoTightenScore = 0;
-                m_safetyMarginMs = std::min(maxMargin, m_safetyMarginMs + 0.45);
+                m_safetyMarginMs = std::min(maxMargin, m_safetyMarginMs + 0.35);
             } else if (inFlight >= 2 && (!gpuTrust || gpuPct >= 96.5f)) {
                 if (m_autoTightenScore < 80) m_autoTightenScore++;
                 const double step = (m_autoTightenScore >= 25) ? 0.04 : 0.02;
@@ -647,31 +650,24 @@ private:
         }
         liveSafetyMarginMs.store((float)m_safetyMarginMs, std::memory_order_relaxed);
 
-        // 3. Compute slew-rate-limited Just-In-Time (JIT) pre-input sleep
-        //    When VRR Cap is already pacing or we just waited on the GPU fence, yield extra JIT sleep
-        //    so two pacers never fight and inject frame-time jitter into 3X-6X MFG!
+        // 3. Zero-square-wave slew-rate-limited Just-In-Time (JIT) pre-input sleep:
+        //    ALL transitions (including VRR yield and inFlight==0 backoff) pass strictly through
+        //    m_smoothSleepMs so sleep NEVER snaps 0ms <-> 5ms frame-to-frame (preserving ~0.2-0.3ms MFG jitter!).
         double rawJitMs = 0.0;
-        if (!vrrPacingActive && !didFenceWait && !cpuBound && inFlight >= 1 && m_emaFrameMs >= 3.0 && m_emaCpuWorkMs > 0.05) {
+        if (!vrrPacingActive && !cpuBound && inFlight >= 1 && m_emaFrameMs >= 3.0 && m_emaCpuWorkMs > 0.05) {
             rawJitMs = (m_emaFrameMs - m_emaCpuWorkMs - m_safetyMarginMs) * sleepScale;
-            const double maxSleepMs = std::min(m_emaFrameMs * 0.60, 16.0);
+            const double maxSleepMs = std::min(m_emaFrameMs * 0.55, 14.0);
             rawJitMs = std::clamp(rawJitMs, 0.0, maxSleepMs);
         }
 
-        // Smooth slew-rate limiter: prevents sawtooth 0ms <-> 6ms jumps that cause MFG Presenter jitter!
         const double diff = rawJitMs - m_smoothSleepMs;
         if (diff > maxStepUp) m_smoothSleepMs += maxStepUp;
         else if (diff < -maxStepDown) m_smoothSleepMs -= maxStepDown;
-        else m_smoothSleepMs = m_smoothSleepMs * 0.85 + rawJitMs * 0.15;
+        else m_smoothSleepMs = m_smoothSleepMs * 0.90 + rawJitMs * 0.10;
         if (m_smoothSleepMs < 0.05) m_smoothSleepMs = 0.0;
 
-        double targetSleepMs = (vrrPacingActive || didFenceWait || inFlight == 0) ? 0.0 : m_smoothSleepMs;
-
-        // Never exceed remaining ideal period since previous input exit
-        if (targetSleepMs > 0.0 && m_prevInputTickQpc > 0 && m_emaFrameMs >= 3.0) {
-            const double sincePrevInMs = (double)(tEnter.QuadPart - m_prevInputTickQpc) / qpcMs;
-            const double remPeriod = std::max(0.0, (m_emaFrameMs - m_safetyMarginMs * 0.5) - sincePrevInMs);
-            if (remPeriod < targetSleepMs) targetSleepMs = remPeriod;
-        }
+        // Subtract any fence wait already spent this frame so total pre-input wait stays continuous
+        double targetSleepMs = std::max(0.0, m_smoothSleepMs - fenceWaitMs);
 
         // 4. Honor game's Anti-Lag 2 maxFPS cap if explicitly requested (maxFPS > 0)
         const uint32_t capFps = gameAl2MaxFps.load(std::memory_order_relaxed);
