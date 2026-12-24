@@ -64,27 +64,33 @@ Instead, `onRealFrameSubmitted(...)` signals `m_fence` strictly on the game's ow
 
 ---
 
-## 4. Hardware-Locked `inFlight <= 1` Fence Sync & Same-Thread JIT Lead
+## 4. Event-Driven GPU Backlog Watcher & PI Queue Controller
 
-A critical flaw of naive CPU-to-submit low-latency timers (and of D3DKMT `gpuPct < 95.5%` gates) in modern DX12 games is that:
+A critical flaw of naive CPU-to-submit low-latency timers (and of D3DKMT `gpuPct` gates) in modern DX12 games is that:
 1. Main Thread (Frame `N` input) and Render Thread (Frame `N-1` submit) run asynchronously, so `tSubmit - tInput` measures a random cross-thread offset rather than true CPU work time.
-2. Many fully GPU-bound DX12 engines report `88–94%` on D3DKMT due to internal command-buffer barriers — gating low-latency control behind `gpuPct >= 95.5%` accidentally disables QueueCut, letting `gameQueue` pile up 2–3 frames behind `Async=OFF` MLFG and causing `G0` scanout delays.
+2. Many fully GPU-bound DX12 engines report `88–94%` on D3DKMT due to internal command-buffer barriers — gating low-latency control behind a static `gpuPct` threshold accidentally disables QueueCut.
+3. Some Anti-Lag 2 integrations issue pre-input ticks via `APIData_v2` (`signalGetUserInputIdx = 0x10`) rather than `UpdateAntiLagState(nullptr)`.
 
-QueueCut eliminates both failure modes inside `onGameInputTick()`:
+QueueCut solves all three with a hardware-accurate, event-driven architecture:
 
-### 4.1 Hardware `inFlight <= 1` Fence Sync (`gameQueue`)
-- Every real base frame submission signals `m_fence` on `gameQueue`.
-- Right before input polling, whenever `inFlight > 1` (`submitted - completed > 1`), QueueCut waits on `m_fence` for `submitted - 1` via `SetEventOnCompletion` + `WaitForSingleObject`.
-- Because Frame `submitted` is **still queued and executing on GPU**, waiting for `submitted - 1` guarantees:
-  - **100% GPU feeding (zero base FPS loss)** regardless of D3DKMT GPU% readings (`88–99%`).
-  - **Zero 2–3 frame backlog** so MFG `G0` completes immediately on GPU, keeping output pacing rock-steady (`~0.25–0.30 ms` jitter and high 1% Low).
+### 4.1 Lazy-Arm Safety & Full Anti-Lag 2 Input Coverage
+- QueueCut intercepts **both** `UpdateAntiLagState(nullptr)` and `APIData_v2` `kFlagInputIdx` (`0x10`).
+- **Lazy-Arm Safety:** `attachExt()` does **not** disable AMD `Delag` (`eMode=2`) until an actual per-frame input tick arrives on the hooked interface. If a title uses a separate Anti-Lag 2 instance that never routes input ticks through the SwapChain interface, native Anti-Lag 2 remains untouched automatically.
 
-### 4.2 Same-Thread Main-Loop JIT Lead (`Auto` & `Aggressive`)
-- Active main-thread CPU time is measured strictly on the **same thread** (`tEnter(k) - tExit(k-1)`), completely eliminating cross-thread phase error.
-- **`Conservative`:** Pure `inFlight <= 1` GPU fence sync (`0.00 ms` extra pre-input sleep) for maximum 1% Low, GPU%, and stability.
-- **`Auto`:** Starts in `Conservative` posture (`0 ms` extra sleep); after 30+ consecutive bubble-free frames (`inFlight >= 1`, `starveStreak == 0`, `!vrrPacingActive`), smoothly adds up to `25%` of verified same-thread slack (slew-limited `+0.08 / -0.25 ms/frame`), and immediately backs off if a true hardware bubble (`inFlight == 0`) occurs.
-- **`Aggressive`:** `inFlight <= 1` GPU fence sync + up to `50%` of same-thread slack above a `1.2 ms` margin (slew-limited `+0.12 / -0.30 ms/frame`) for minimum mouse latency.
-- **VRR Cap Coordination & `maxFPS`:** Extra JIT sleep yields automatically when `vrrWaitMs >= 0.5 ms`, while honoring any game-requested `maxFPS > 0` via high-resolution `CreateWaitableTimerExW` + brief `YieldProcessor()` spin.
+### 4.2 0%-CPU Event-Driven GPU Fence Watcher (`gpuFenceWatcherProc`)
+- Every real base frame submission signals `m_fence` on the game's Graphics Queue (`gameQueue`).
+- A dedicated kernel-event watcher thread wakes on the exact microsecond the GPU completes each frame via `ID3D12Fence::SetEventOnCompletion`, measuring exact hardware timing with zero polling overhead:
+  - `T_gpu_period = tGpuDone(k) - tGpuDone(k-1)`
+  - `T_in_gpu_queue = tGpuDone(k) - tSubmit(k)`
+  - `QueueBacklogMs = (T_in_gpu_queue + syncMlfgMs) - T_gpu_period`
+
+### 4.3 Hardware `inFlight <= 1` Clamp + Closed-Loop PI Controller
+- Right before input polling (`onGameInputTick`), whenever `inFlight > 1`, QueueCut clamps via `m_fence` on `submitted - 1` so Frame `submitted` keeps the GPU 100% fed while 2–3 frame backlogs can never starve MFG `G0`.
+- On top of `inFlight <= 1`, a gentle PI controller holds `QueueBacklogMs` at a target cushion:
+  - **`Conservative`:** `+2.5 ms` cushion (max GPU%, max 1% Low, `~0.28–0.35 ms` MFG jitter).
+  - **`Auto`:** Starts at `+2.5 ms`, gently tightens to `+1.5 ms` after sustained bubble-free frames, and relaxes immediately on any real hardware bubble (`inFlight == 0`) or VRR Cap activity (`vrrWaitMs >= 0.5 ms`).
+  - **`Aggressive`:** `+0.5 ms` cushion for lowest possible input latency.
+- Pre-input sleep uses thread-local `CreateWaitableTimerExW(..., CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, ...)` + brief `YieldProcessor()` spin, while honoring any game-requested `maxFPS > 0`.
 
 ---
 

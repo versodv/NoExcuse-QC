@@ -82,27 +82,36 @@ int main() {
     mfg::NoExcuseQC qc;
     qc.init(nullptr, mfg::QC_MODE_AUTO);
     const bool attached = qc.attachExt(api, true);
-    const bool bypassedInit = qc.amdDelagBypassed.load();
-    const bool disabledAmdInit = (mockApi.disableCalls.load() >= 1);
+    const bool lazyUnarmed = !qc.amdDelagBypassed.load() && (mockApi.disableCalls.load() == 0);
 
     mfg::Al2ApiDataV2 eofPkt{};
     eofPkt.uiSize = sizeof(mfg::Al2ApiDataV2);
     eofPkt.uiVersion = 2u;
     eofPkt.flags = mfg::NoExcuseQC::kFlagEndOfFrame;
 
+    mfg::Al2ApiDataV2 inV2Pkt{};
+    inV2Pkt.uiSize = sizeof(mfg::Al2ApiDataV2);
+    inV2Pkt.uiVersion = 2u;
+    inV2Pkt.flags = mfg::NoExcuseQC::kFlagInputIdx;
+
     for (int f = 0; f < 30; ++f) {
         if (f == 10) qc.setMode(mfg::QC_MODE_CONSERVATIVE);
         if (f == 20) qc.setMode(mfg::QC_MODE_AGGRESSIVE);
 
-        invokeAl2Vtable(api, nullptr);
+        if (f >= 10 && f < 20) invokeAl2Vtable(api, &inV2Pkt);
+        else invokeAl2Vtable(api, nullptr);
         Sleep(2);
         invokeAl2Vtable(api, &eofPkt);
-        qc.onRealFrameSubmitted(cq, 97.5f, true, 0.0f, true, 6, false);
+        qc.onRealFrameSubmitted(cq, 94.0f, true, 0.0f, true, 6, false, 2.5f);
         Sleep(4);
     }
+    Sleep(15);
 
+    const bool bypassedAfter = qc.amdDelagBypassed.load();
+    const bool disabledAmdAfter = (mockApi.disableCalls.load() >= 1);
     const int amdNullWhileActive = mockApi.nullTicks.load();
     const uint64_t qcTicks = qc.inputTickCount.load();
+    const uint64_t qcV2Ticks = qc.v2InputTickCount.load();
     const uint64_t qcRends = qc.renderEndCount.load();
     const uint64_t qcSubs  = qc.submitCount.load();
     const float qcLatMs    = qc.liveRenderLatencyMs.load();
@@ -122,13 +131,13 @@ int main() {
     dev->Release();
     fac->Release();
 
-    printf("[QueueCut DX12 Test] attached=%d bypass=%d amdDis=%d amdNullActive=%d qcTicks=%llu qcRends=%llu qcSubs=%llu lat=%.2fms offRestore=%d amdNullOff=%d vtRestored=%d devRem=0x%08lX\n",
-           attached ? 1 : 0, bypassedInit ? 1 : 0, disabledAmdInit ? 1 : 0, amdNullWhileActive,
-           (unsigned long long)qcTicks, (unsigned long long)qcRends, (unsigned long long)qcSubs,
+    printf("[QueueCut DX12 Test] attached=%d lazy=%d bypass=%d amdDis=%d amdNullActive=%d qcTicks=%llu v2Ticks=%llu qcRends=%llu qcSubs=%llu lat=%.2fms offRestore=%d amdNullOff=%d vtRestored=%d devRem=0x%08lX\n",
+           attached ? 1 : 0, lazyUnarmed ? 1 : 0, bypassedAfter ? 1 : 0, disabledAmdAfter ? 1 : 0, amdNullWhileActive,
+           (unsigned long long)qcTicks, (unsigned long long)qcV2Ticks, (unsigned long long)qcRends, (unsigned long long)qcSubs,
            qcLatMs, restoredAmdOnOff ? 1 : 0, amdNullWhenOff, vtRestored ? 1 : 0, (unsigned long)devRem);
 
-    const bool ok = attached && bypassedInit && disabledAmdInit &&
-                    (amdNullWhileActive == 0) && (qcTicks == 30) && (qcRends == 30) && (qcSubs == 30) &&
+    const bool ok = attached && lazyUnarmed && bypassedAfter && disabledAmdAfter &&
+                    (amdNullWhileActive == 0) && (qcTicks == 30) && (qcV2Ticks == 10) && (qcRends == 30) && (qcSubs == 30) &&
                     (qcLatMs > 0.5f) && restoredAmdOnOff && (amdNullWhenOff == 2) &&
                     vtRestored && SUCCEEDED(devRem);
     if (ok) {
