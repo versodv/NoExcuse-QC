@@ -1,46 +1,60 @@
 # NoExcuse-QC (QueueCut)
 
-**Snappier mouse feel, higher GPU usage, and smoother 3×–6× Multi-Frame Generation — without losing base FPS.**
+> **NoExcuse Ecosystem:** [NoExcuse Launcher](https://github.com/versodv/noexcuse-launcher) · [NoExcuse-FG (Auto / 2×–6× Frame Gen)](https://github.com/versodv/noexcuse-fg) · [NoExcuse-SR (FSR4+ / FSR4−)](https://github.com/versodv/noexcuse-sr) · **NoExcuse-QC (QueueCut)** · [Troubleshooting & FAQ](https://github.com/versodv/noexcuse-launcher/blob/main/docs/TROUBLESHOOTING.md)
 
-> **Looking for technical deep-dive & engineering details?** See [ARCHITECTURE.md](./ARCHITECTURE.md).
+**Automatic input-latency reduction for DirectX 12 games — built into [NoExcuse-FG](https://github.com/versodv/noexcuse-fg) for smooth Adaptive (`1.0×–6.0×`) and `2×–6×` Frame Generation.**
 
----
-
-## What is QueueCut?
-
-When you play a DirectX 12 game with **Multi-Frame Generation (3×, 4×, 5×, 6×)**, your mouse can feel sluggish if frames pile up in the render queue.
-
-Standard **AMD Radeon Anti-Lag 2** was built only for **2× Frame Generation**. When you run 3×–6× Frame Generation with Anti-Lag 2 enabled in-game, the driver's built-in pacing loop often misjudges the extra generated frames — causing:
-- Lower GPU usage (e.g., 82–88% instead of 96–99%)
-- Noticeable base FPS drops
-- Uneven frame pacing and micro-stutters
-
-**QueueCut** solves this automatically. Whenever a game has **Anti-Lag 2 enabled**, QueueCut steps in right before the game reads your mouse/keyboard input, trims the render queue cleanly for **2×–6×** Frame Generation, and protects your GPU utilization and base FPS at the same time.
-
-If a game does **not** use Anti-Lag 2 (or you turn Anti-Lag 2 off in the game menu), QueueCut stays on **Standby** with **0.00 ms** overhead.
+> **Want the engineering internals?** See [ARCHITECTURE.md](./ARCHITECTURE.md).
 
 ---
 
-## Why Use QueueCut?
+## What Is QueueCut?
 
-- **Responsive Mouse Feel even at 5×–6×:** Prevents frames from piling up ahead of the GPU, making camera movement feel noticeably tighter and more direct.
-- **Protects GPU% & Base FPS:** Continuously watches your GPU load and render queue. The moment your GPU starts running dry, QueueCut backs off automatically so your GPU stays fed (95–99%).
-- **Smooth Frame Pacing:** Smoothly ramps timing adjustments instead of making sudden frame-to-frame jumps, avoiding sawtooth jitter with Multi-Frame Generation.
-- **VRR Cap Friendly:** Works hand-in-hand with Frame Generation VRR Caps so two limiters never fight each other.
-- **Zero Setup Required:** Works out of the box inside **NoExcuse-FG** — just enable Anti-Lag 2 in your game's graphics settings.
+In DirectX 12 games (especially with **Multi-Frame Generation**), mouse and keyboard input can feel floaty when extra frames pile up in the render queue before reaching your monitor.
+
+**QueueCut** fixes this automatically in games that do **not** have native **AMD Radeon Anti-Lag 2** active. It trims excess queue buildup right before the game reads your mouse/keyboard input — while keeping your GPU utilization, 1% Low FPS, and frame pacing smooth:
+
+| Game Situation | What QueueCut Does |
+| :--- | :--- |
+| **Game has Native Anti-Lag 2 ON** | Automatically stays in passive standby (`NativeAL2`, `0.00 ms` overhead) so AMD's native low-latency pipeline runs untouched with zero conflict. |
+| **Frame Generation ON (No Anti-Lag 2)** | Trims idle queue wait right before input polling and adapts smoothly across both fixed `2×–6×` and Adaptive `1.0×–6.0×` Frame Generation. |
+| **Frame Generation OFF / Direct SwapChain (No Anti-Lag 2)** | Caps queued GPU frames cleanly so input stays responsive without hurting GPU usage. |
 
 ---
 
-## Modes
+## Key Features
 
-QueueCut appears as a single clean dropdown button at the bottom of the **`[Home]`** in-game overlay menu (and in the **OptiScaler** plugin tab). By default it starts in **`Auto`**; click it (or press **Enter**) to open the dropdown list and use the **Up/Down** keys or mouse to choose between **`Off`**, **`Auto`**, **`Conservative`**, and **`Aggressive`** at any time:
+- **Snappier Input Feel:** Cuts excess render-queue delay in DX12 games without native low-latency support.
+- **Zero Conflict With Anti-Lag 2:** Detects native AMD Anti-Lag 2 automatically and steps aside completely (`0.00 ms` overhead).
+- **Protects FPS & GPU Usage:** Watches GPU load continuously and backs off immediately if GPU headroom dips, keeping GPU usage and 1% Low FPS high.
+- **VRR Cap Friendly:** Yields automatically whenever your VRR FPS cap is actively limiting frames so limiters never fight each other.
+- **Zero Setup:** Built right into **NoExcuse-FG** and enabled by default in **`Auto`** mode.
 
-| Mode | Best For | Behavior |
+---
+
+## Modes (`[Home]` Menu — Live Toggle)
+
+Change **QueueCut** live in-game from the **`[Home]`** overlay (under `IMAGE & LATENCY`) or inside OptiScaler's **NoExcuse-FG** plugin tab:
+
+| Mode | Best For | What It Does |
 | :--- | :--- | :--- |
-| **`Auto`** *(Default)* | Everyone | Starts in **Conservative** posture to protect full GPU% and base FPS. When your GPU is steadily saturated, it gently tightens latency — and immediately backs off if GPU usage dips. |
-| **`Conservative`** | Maximum FPS & GPU% | Prioritizes keeping GPU utilization at 96–99% with zero base FPS loss while still cutting excess render queue buildup. |
-| **`Aggressive`** | Lowest Possible Input Lag | Targets the tightest possible render queue for the snappiest mouse response. |
-| **`Off`** *(INI / OptiScaler)* | Native Comparison | Disables QueueCut and hands control directly back to standard AMD Anti-Lag 2. |
+| **`Auto`** *(Default)* | Everyday play | Starts safely to protect FPS, smoothly tightens input latency when frames are steady, and backs off immediately on GPU dips. |
+| **`Conservative`** | Maximum FPS & 1% Low | Keeps a wider safety margin to prioritize maximum GPU utilization and 1% Low stability while still trimming excess queue delay. |
+| **`Aggressive`** | Lowest Possible Input Lag | Keeps the render queue as tight as possible for the snappiest mouse response. |
+| **`Off`** | Disabled | Turns QueueCut off completely (`0.00 ms` intervention). |
+
+---
+
+## Verified Real-Game Results
+
+*Pragmata (`RX 7800 XT`, `1440p`, `MLFG 6×`, `VRR Cap=OFF`, `HUDLess=YES`, no native Anti-Lag 2):*
+
+| QueueCut Mode | Queue Delay Cut (`2×–6×`) | `6×` Base / Out FPS | `6×` 1% Low | `6×` Jitter | `6×` GPU% | Present Queue |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Off** *(Baseline)* | `0.00 ms` | `82.2` / `492.2 FPS` | `371.6 FPS` | `0.13 ms` | `96%` | `5.44 ms` |
+| **Conservative** | `1.39 – 3.33 ms` | `82.0` / `489.1 FPS` | `351.7 FPS` | `0.17 ms` | `96%` | `4.31 ms` |
+| **Auto** *(Default)* | `3.65 – 4.88 ms` | `87.1` / **`519.6 FPS`** | `348.4 FPS` | `0.15 ms` | `96%` | **`3.51 ms`** |
+| **Aggressive** | **`6.25 – 7.57 ms`** | `81.3` / `486.2 FPS` | `312.1 FPS` | `0.19 ms` | `95%` | **`1.94 ms`** |
 
 ---
 
@@ -64,7 +78,7 @@ $env:MLFG_QUEUECUT = "Auto" # Off | Auto | Conservative | Aggressive
 ## Repository Layout
 
 - [`include/noexcuse_qc.h`](./include/noexcuse_qc.h) — Single-header C++17 implementation of QueueCut.
-- [`ARCHITECTURE.md`](./ARCHITECTURE.md) — Engineering specification (Anti-Lag 2 vtable interception, `gameQueue` fence isolation, slew-rate limited JIT pacing, VRR coordination, and `Async=OFF` 4×–6× tuning).
+- [`ARCHITECTURE.md`](./ARCHITECTURE.md) — Technical specification (passive Anti-Lag 2 observer, `Pxy` & `Fence` routing, Adaptive FG `K`-compensation, and VRR coordination).
 - [`tests/test_queuecut.cpp`](./tests/test_queuecut.cpp) — Standalone DirectX 12 hardware verification test.
 - [`LICENSE`](./LICENSE) — Source-Available (All Rights Reserved) license.
 
